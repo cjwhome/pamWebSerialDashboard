@@ -48,6 +48,7 @@ const SENSOR_MAP = [
     unit: "µg/m³",
   },
   { key: "NO2", matches: (h) => /\bNO2\b/i.test(h), label: "NO₂", unit: "ppb" },
+  { key: "SO2", matches: (h) => /\bSO2\b/i.test(h), label: "SO₂", unit: "ppm" },
   { key: "CO", matches: (h) => /\bCO\b/i.test(h), label: "CO", unit: "ppb" },
   { key: "CO2", matches: (h) => /\bCO2\b/i.test(h), label: "CO₂", unit: "ppm" },
   { key: "TVOC", matches: (h) => /TVOC/i.test(h), label: "TVOCs", unit: "ppb" },
@@ -211,6 +212,24 @@ export default function PamWebSerialDashboard() {
   const latestRef = useRef({});
   const seriesRef = useRef({});
 
+  // --- Snapshot recorder (File System Access API) ---
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordName, setRecordName] = useState("");
+  const [promptOnConnect, setPromptOnConnect] = useState(true);
+  const hasFSAP =
+    typeof window !== "undefined" && "showSaveFilePicker" in window;
+
+  // keep latest flags in refs for async callbacks
+  const isRecordingRef = useRef(false);
+  useEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  const recordRef = useRef({
+    fileHandle: null, // FileSystemFileHandle
+  });
+  const snapshotTimerRef = useRef(null);
+
   useEffect(() => {
     csvHeaderRef.current = csvHeader;
   }, [csvHeader]);
@@ -320,6 +339,118 @@ export default function PamWebSerialDashboard() {
     } catch {
       return "";
     }
+  }
+
+  function getPresentSensorsFromHeader(hdr) {
+    if (!Array.isArray(hdr)) return [];
+    return SENSOR_MAP.filter((m) => hdr.some((h) => m.matches(h)));
+  }
+
+  async function pickRecordFile() {
+    if (!hasFSAP) {
+      pushLog("⚠️ This browser doesn't support the File System Access API.");
+      return;
+    }
+    const suggested = `${getDeviceIdPrefix()}pam_capture_${localStamp()}.csv`;
+    const handle = await window.showSaveFilePicker({
+      suggestedName: suggested,
+      types: [{ description: "CSV", accept: { "text/csv": [".csv"] } }],
+    });
+
+    recordRef.current.fileHandle = handle;
+    setRecordName(handle.name || suggested);
+    setIsRecording(true);
+    pushLog(`Recording to: ${handle.name || suggested}`);
+
+    // Write the first snapshot immediately (header + any existing samples)
+    await recordWriteSnapshot();
+  }
+
+  // Build the same CSV content as exportSeriesCsv() but from refs
+  function buildTimeSeriesCsvString() {
+    const hdr = csvHeaderRef.current;
+    const sensors = getPresentSensorsFromHeader(hdr);
+    if (!sensors.length) return ""; // nothing yet
+
+    const seriesMap = seriesRef.current || {};
+    const mapsByKey = {};
+    const allTimes = new Set();
+
+    for (const m of sensors) {
+      const arr = seriesMap[m.key] || [];
+      mapsByKey[m.key] = new Map(arr.map((p) => [p.t, p.v]));
+      for (const p of arr) allTimes.add(p.t);
+    }
+    const times = Array.from(allTimes).sort((a, b) => a - b);
+
+    const headerCells = [
+      "Time",
+      ...sensors.map((m) =>
+        csvCell(m.unit ? `${m.label} (${m.unit})` : m.label)
+      ),
+    ];
+    const rows = [headerCells.join(",")];
+
+    for (const t of times) {
+      const row = [csvCell(toLocalISO(t))];
+      for (const m of sensors) row.push(csvCell(mapsByKey[m.key].get(t) ?? ""));
+      rows.push(row.join(","));
+    }
+    return rows.join("\r\n");
+  }
+
+  // Overwrite the chosen file with BOM + full snapshot
+  async function recordWriteSnapshot() {
+    if (!isRecordingRef.current || !recordRef.current.fileHandle) return;
+    const csv = buildTimeSeriesCsvString();
+    if (!csv) return; // no sensors yet
+
+    try {
+      const writer = await recordRef.current.fileHandle.createWritable(); // overwrite
+      // UTF-8 BOM so Excel shows µg/m³ / CO₂ correctly
+      await writer.write(new Uint8Array([0xef, 0xbb, 0xbf]));
+      await writer.write(csv);
+      await writer.close();
+    } catch (e) {
+      pushLog(`⚠️ Record snapshot failed: ${e.message}`);
+      setIsRecording(false);
+    }
+  }
+
+  // Debounce snapshots so we don’t write on every single line synchronously
+  function recordScheduleSnapshot() {
+    if (!isRecordingRef.current || !recordRef.current.fileHandle) return;
+    if (snapshotTimerRef.current) return;
+    snapshotTimerRef.current = setTimeout(async () => {
+      snapshotTimerRef.current = null;
+      await recordWriteSnapshot();
+    }, 600); // tweak debounce window if you like
+  }
+
+  async function stopRecording() {
+    try {
+      if (snapshotTimerRef.current) {
+        clearTimeout(snapshotTimerRef.current);
+        snapshotTimerRef.current = null;
+      }
+      await recordWriteSnapshot(); // final snapshot
+    } finally {
+      recordRef.current.fileHandle = null;
+      setIsRecording(false);
+      pushLog("Recording stopped.");
+    }
+  }
+
+  async function downloadRecordingNow() {
+    if (!recordRef.current.fileHandle) return;
+    // Ensure latest snapshot then read back and download
+    await recordWriteSnapshot();
+    const file = await recordRef.current.fileHandle.getFile();
+    const buf = await file.arrayBuffer();
+    downloadCsv(
+      recordName || `pam_capture_${localStamp()}.csv`,
+      new TextDecoder().decode(buf)
+    );
   }
 
   // -----------------------------
@@ -561,6 +692,9 @@ export default function PamWebSerialDashboard() {
         }
         return next;
       });
+
+      // After updating series, snapshot the file (debounced)
+      recordScheduleSnapshot();
     }
   }
 
