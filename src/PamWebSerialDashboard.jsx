@@ -9,12 +9,16 @@ import {
   ResponsiveContainer,
   Legend,
 } from "recharts";
+import packageJson from "../package.json";
+
+const APP_VERSION = packageJson.version;
 
 // --- Persistent settings keys ---
 const LS = {
   BAUD: "pam.baud",
   NL: "pam.nl",
   TAB: "pam.tab",
+  AUTO_HEADER: "pam.autoHeader",
 };
 
 /* =========================================================================
@@ -202,6 +206,7 @@ export default function PamWebSerialDashboard() {
   const [customCmd, setCustomCmd] = useState("");
   const [customHeaderText, setCustomHeaderText] = useState("");
   const [maxPoints] = useState(600);
+  const [autoGetHeader, setAutoGetHeader] = useState(false);
 
   // Terminal typing echo
   const [echoInput, setEchoInput] = useState(true);
@@ -211,6 +216,15 @@ export default function PamWebSerialDashboard() {
   const csvHeaderRef = useRef(null);
   const latestRef = useRef({});
   const seriesRef = useRef({});
+
+  // State for header retrieval from device
+  const headerRetrievalRef = useRef({
+    active: false,
+    stage: null, // 'waiting_menu' | 'waiting_header' | 'done'
+    resolve: null,
+    reject: null,
+    headerString: null,
+  });
 
   // --- Snapshot recorder (File System Access API) ---
   const [isRecording, setIsRecording] = useState(false);
@@ -305,6 +319,11 @@ export default function PamWebSerialDashboard() {
     ) {
       setActiveTab(savedTab);
     }
+
+    const savedAutoHeader = localStorage.getItem(LS.AUTO_HEADER);
+    if (savedAutoHeader === "true") {
+      setAutoGetHeader(true);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -318,6 +337,9 @@ export default function PamWebSerialDashboard() {
   useEffect(() => {
     localStorage.setItem(LS.TAB, activeTab);
   }, [activeTab]);
+  useEffect(() => {
+    localStorage.setItem(LS.AUTO_HEADER, String(autoGetHeader));
+  }, [autoGetHeader]);
 
   // Prefix helper: pulls DeviceId from the current header/latest and sanitizes it
   function getDeviceIdPrefix() {
@@ -533,7 +555,7 @@ export default function PamWebSerialDashboard() {
         .catch(() => null);
       if (!port) return;
 
-      await port.open({ baudRate, bufferSize: 65536 });
+      await port.open({ baudRate, bufferSize: 1 << 16 });
       portRef.current = port;
 
       // Reader: bytes -> text -> lines
@@ -560,6 +582,18 @@ export default function PamWebSerialDashboard() {
 
       setIsConnected(true);
       readLoop();
+
+      // Auto-retrieve header if enabled
+      if (autoGetHeader) {
+        // Small delay to let the device stabilize
+        setTimeout(async () => {
+          try {
+            await getHeaderFromDevice();
+          } catch (err) {
+            // Error already logged
+          }
+        }, 1000);
+      }
     } catch (err) {
       console.error(err);
       pushLog(`⚠️ Connect error: ${err.message}`);
@@ -601,6 +635,63 @@ export default function PamWebSerialDashboard() {
   }
 
   // -----------------------------
+  // Get header from PAM device
+  // -----------------------------
+  async function getHeaderFromDevice() {
+    if (!writerRef.current || !isConnected) {
+      pushLog("⚠️ Cannot retrieve header: not connected");
+      throw new Error("Not connected to device");
+    }
+
+    if (headerRetrievalRef.current.active) {
+      pushLog("⚠️ Header retrieval already in progress");
+      throw new Error("Header retrieval already in progress");
+    }
+
+    pushLog("📋 Starting header retrieval from device...");
+
+    return new Promise((resolve, reject) => {
+      // Set up state
+      headerRetrievalRef.current = {
+        active: true,
+        stage: 'waiting_menu',
+        resolve,
+        reject,
+        headerString: null,
+      };
+
+      // Set timeout in case device doesn't respond
+      const timeout = setTimeout(() => {
+        if (headerRetrievalRef.current.active) {
+          headerRetrievalRef.current.active = false;
+          pushLog("⚠️ Header retrieval timed out");
+          reject(new Error("Header retrieval timed out"));
+        }
+      }, 10000); // 10 second timeout
+
+      // Clean up timeout on resolve/reject
+      const originalResolve = resolve;
+      const originalReject = reject;
+      headerRetrievalRef.current.resolve = (value) => {
+        clearTimeout(timeout);
+        originalResolve(value);
+      };
+      headerRetrievalRef.current.reject = (error) => {
+        clearTimeout(timeout);
+        originalReject(error);
+      };
+
+      // Send 'm' to enter menu
+      writerRef.current.write('m\r').catch(err => {
+        clearTimeout(timeout);
+        headerRetrievalRef.current.active = false;
+        pushLog(`⚠️ Failed to send 'm': ${err.message}`);
+        reject(err);
+      });
+    });
+  }
+
+  // -----------------------------
   // Stream read & parse
   // -----------------------------
   async function readLoop() {
@@ -623,6 +714,59 @@ export default function PamWebSerialDashboard() {
 
     // Always log raw for debugging
     pushLog(trimmed);
+
+    // Handle header retrieval state machine
+    if (headerRetrievalRef.current.active) {
+      const state = headerRetrievalRef.current;
+
+      if (state.stage === 'waiting_menu') {
+        // Look for menu prompt
+        if (/Menu>/i.test(trimmed) || /Press.*\?.*enter.*actions/i.test(trimmed)) {
+          pushLog("📋 Menu detected, requesting header...");
+          state.stage = 'waiting_header';
+          // Send 'k' to request header
+          if (writerRef.current) {
+            writerRef.current.write('k\r').catch(err => {
+              pushLog(`⚠️ Failed to send 'k': ${err.message}`);
+              state.reject?.(err);
+              state.active = false;
+            });
+          }
+        }
+        return; // Don't process this line as normal data
+      }
+
+      if (state.stage === 'waiting_header') {
+        // Look for a header line (contains commas and letters, not just numbers)
+        if (/,/.test(trimmed) && /[A-Za-z]/.test(trimmed) && !looksLikeNumericCsv(trimmed)) {
+          pushLog("✓ Header string received!");
+          state.headerString = trimmed;
+          state.stage = 'exiting';
+
+          // Send 'x' to exit menu
+          if (writerRef.current) {
+            writerRef.current.write('x\r').then(() => {
+              pushLog("✓ Exited menu, resuming normal operation");
+              // Parse and set the header
+              const tokens = state.headerString.split(/\s*,\s*/);
+              csvHeaderRef.current = tokens;
+              setCsvHeader(tokens);
+
+              state.resolve?.(tokens);
+              state.active = false;
+              state.stage = null;
+            }).catch(err => {
+              pushLog(`⚠️ Failed to exit menu: ${err.message}`);
+              state.reject?.(err);
+              state.active = false;
+            });
+          }
+        }
+        return; // Don't process this line as normal data
+      }
+
+      return; // Still in retrieval mode, don't process as normal data
+    }
 
     // If we don't have a header yet, try to detect one or assume default
     if (!csvHeaderRef.current) {
@@ -830,6 +974,9 @@ export default function PamWebSerialDashboard() {
               />
               <h1 className="text-xl font-semibold text-slate-900">
                 PAM WebSerial Dashboard
+                <span className="ml-2 text-sm font-normal text-slate-400">
+                  v{APP_VERSION}
+                </span>
                 {deviceId ? (
                   <span className="ml-2 text-base font-normal text-slate-500">
                     · Device {deviceId}
@@ -986,28 +1133,42 @@ export default function PamWebSerialDashboard() {
               <div className="mb-2 text-sm font-medium text-slate-700">
                 Serial Options
               </div>
-              <div className="flex items-center gap-2">
-                <label className="text-sm">Auto newline:</label>
-                <select
-                  value={autoNewline}
-                  onChange={(e) => setAutoNewline(e.target.value)}
-                  className="rounded-lg border border-slate-300 px-2 py-1 text-sm"
-                >
-                  <option value="none">(none)</option>
-                  <option value="\r">CR (\r)</option>
-                  <option value="\n">LF (\n)</option>
-                  <option value="\r\n">CRLF (\r\n)</option>
-                </select>
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <label className="text-sm">Auto newline:</label>
+                  <select
+                    value={autoNewline}
+                    onChange={(e) => setAutoNewline(e.target.value)}
+                    className="rounded-lg border border-slate-300 px-2 py-1 text-sm"
+                  >
+                    <option value="none">(none)</option>
+                    <option value="\r">CR (\r)</option>
+                    <option value="\n">LF (\n)</option>
+                    <option value="\r\n">CRLF (\r\n)</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-sm text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={autoGetHeader}
+                    onChange={(e) => setAutoGetHeader(e.target.checked)}
+                  />
+                  Auto-retrieve header on connect
+                </label>
+
                 <button
                   onClick={() => {
                     setBaudRate(115200);
                     setAutoNewline("\r");
+                    setAutoGetHeader(false);
                     setActiveTab("latest");
                     localStorage.removeItem(LS.BAUD);
                     localStorage.removeItem(LS.NL);
                     localStorage.removeItem(LS.TAB);
+                    localStorage.removeItem(LS.AUTO_HEADER);
                   }}
-                  className="mt-3 rounded-lg border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
+                  className="rounded-lg border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
                 >
                   Reset Saved Settings
                 </button>
@@ -1022,6 +1183,20 @@ export default function PamWebSerialDashboard() {
                 className="mt-3 rounded-lg border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
               >
                 Assume Default Header
+              </button>
+
+              <button
+                onClick={async () => {
+                  try {
+                    await getHeaderFromDevice();
+                  } catch (err) {
+                    // Error already logged in the function
+                  }
+                }}
+                disabled={!isConnected}
+                className="mt-3 rounded-lg border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Get Header from Device
               </button>
 
               <div className="mt-3 flex gap-2">
@@ -1051,9 +1226,10 @@ export default function PamWebSerialDashboard() {
               </div>
 
               <p className="mt-2 text-xs text-slate-500">
-                Tip: PAM menu commands are single letters (e.g., <code>m</code>{" "}
-                to open menu, <code>k</code> for header, <code>x</code> to
-                exit).
+                Tip: Use "Get Header from Device" to automatically retrieve the
+                header string from your PAM device. This sends menu commands (
+                <code>m</code> → <code>k</code> → <code>x</code>) to fetch the
+                actual header and resume normal operation.
               </p>
             </div>
           </section>
