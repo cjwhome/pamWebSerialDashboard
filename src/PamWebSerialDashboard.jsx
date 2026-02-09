@@ -206,7 +206,7 @@ export default function PamWebSerialDashboard() {
   const [customCmd, setCustomCmd] = useState("");
   const [customHeaderText, setCustomHeaderText] = useState("");
   const [maxPoints] = useState(600);
-  const [autoGetHeader, setAutoGetHeader] = useState(false);
+  const [autoGetHeader, setAutoGetHeader] = useState(true);
 
   // Terminal typing echo
   const [echoInput, setEchoInput] = useState(true);
@@ -224,6 +224,15 @@ export default function PamWebSerialDashboard() {
     resolve: null,
     reject: null,
     headerString: null,
+  });
+
+  // Auto-retry mechanism for header retrieval
+  const autoRetryRef = useRef({
+    failedParseCount: 0,
+    lastRetryTime: 0,
+    retryAttempts: 0,
+    maxRetries: 5,
+    retryDelay: 5000, // 5 seconds between retries
   });
 
   // --- Snapshot recorder (File System Access API) ---
@@ -321,9 +330,10 @@ export default function PamWebSerialDashboard() {
     }
 
     const savedAutoHeader = localStorage.getItem(LS.AUTO_HEADER);
-    if (savedAutoHeader === "true") {
-      setAutoGetHeader(true);
+    if (savedAutoHeader !== null) {
+      setAutoGetHeader(savedAutoHeader === "true");
     }
+    // If null (first time), keep the default (true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -623,6 +633,10 @@ export default function PamWebSerialDashboard() {
       }
     } finally {
       setIsConnected(false);
+      // Reset auto-retry counters on disconnect
+      autoRetryRef.current.failedParseCount = 0;
+      autoRetryRef.current.retryAttempts = 0;
+      autoRetryRef.current.lastRetryTime = 0;
     }
   }
 
@@ -632,6 +646,39 @@ export default function PamWebSerialDashboard() {
       if (next.length > 2000) next.splice(0, next.length - 2000);
       return next;
     });
+  }
+
+  // -----------------------------
+  // Auto-retry header retrieval
+  // -----------------------------
+  async function tryAutoRetryHeader() {
+    const now = Date.now();
+    const retry = autoRetryRef.current;
+
+    // Check if we should attempt a retry
+    if (
+      !isConnected ||
+      !writerRef.current ||
+      headerRetrievalRef.current.active ||
+      retry.retryAttempts >= retry.maxRetries ||
+      now - retry.lastRetryTime < retry.retryDelay
+    ) {
+      return;
+    }
+
+    retry.lastRetryTime = now;
+    retry.retryAttempts++;
+
+    pushLog(`🔄 Auto-retrying header retrieval (attempt ${retry.retryAttempts}/${retry.maxRetries})...`);
+
+    try {
+      await getHeaderFromDevice();
+      // Success - reset counters
+      retry.failedParseCount = 0;
+      retry.retryAttempts = 0;
+    } catch (err) {
+      // Error already logged in getHeaderFromDevice
+    }
   }
 
   // -----------------------------
@@ -752,6 +799,10 @@ export default function PamWebSerialDashboard() {
               csvHeaderRef.current = tokens;
               setCsvHeader(tokens);
 
+              // Reset auto-retry counters on successful header retrieval
+              autoRetryRef.current.failedParseCount = 0;
+              autoRetryRef.current.retryAttempts = 0;
+
               state.resolve?.(tokens);
               state.active = false;
               state.stage = null;
@@ -775,6 +826,8 @@ export default function PamWebSerialDashboard() {
         const tokens = trimmed.split(/\s*,\s*/);
         csvHeaderRef.current = tokens;
         setCsvHeader(tokens);
+        autoRetryRef.current.failedParseCount = 0;
+        autoRetryRef.current.retryAttempts = 0;
         return;
       }
       // Numeric row first — assume default if length matches
@@ -783,8 +836,16 @@ export default function PamWebSerialDashboard() {
         if (cells.length === DEFAULT_HEADER.length) {
           csvHeaderRef.current = DEFAULT_HEADER;
           setCsvHeader(DEFAULT_HEADER);
+          autoRetryRef.current.failedParseCount = 0;
+          autoRetryRef.current.retryAttempts = 0;
           // fall through to parse this very row as data
         } else {
+          // Failed to parse - increment counter and check for auto-retry
+          autoRetryRef.current.failedParseCount++;
+          if (autoRetryRef.current.failedParseCount >= 3) {
+            // After 3 failed parse attempts, try to auto-retrieve header
+            tryAutoRetryHeader().catch(() => {});
+          }
           return; // wait for a header or matching-length row
         }
       } else {
@@ -804,7 +865,20 @@ export default function PamWebSerialDashboard() {
           hdr,
           line: trimmed,
         });
+
+        // Track mismatches and potentially retry header retrieval
+        autoRetryRef.current.failedParseCount++;
+        if (autoRetryRef.current.failedParseCount >= 5) {
+          pushLog(`⚠️ Multiple CSV length mismatches detected (expected ${hdr.length}, got ${cells.length})`);
+          // Try to get fresh header from device
+          tryAutoRetryHeader().catch(() => {});
+        }
         return;
+      }
+
+      // Successfully parsed - reset fail counter
+      if (autoRetryRef.current.failedParseCount > 0) {
+        autoRetryRef.current.failedParseCount = 0;
       }
 
       const row = {};
@@ -1178,6 +1252,8 @@ export default function PamWebSerialDashboard() {
                 onClick={() => {
                   csvHeaderRef.current = DEFAULT_HEADER;
                   setCsvHeader(DEFAULT_HEADER);
+                  autoRetryRef.current.failedParseCount = 0;
+                  autoRetryRef.current.retryAttempts = 0;
                   pushLog("Assumed default header");
                 }}
                 className="mt-3 rounded-lg border border-slate-300 px-3 py-1 text-sm hover:bg-slate-50"
@@ -1216,6 +1292,8 @@ export default function PamWebSerialDashboard() {
                     if (tokens.length) {
                       csvHeaderRef.current = tokens;
                       setCsvHeader(tokens);
+                      autoRetryRef.current.failedParseCount = 0;
+                      autoRetryRef.current.retryAttempts = 0;
                       pushLog("Custom header set");
                     }
                   }}
